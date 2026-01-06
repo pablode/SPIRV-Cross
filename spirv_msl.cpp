@@ -282,6 +282,7 @@ void CompilerMSL::build_implicit_builtins()
 	needs_point_size_output =
 	    msl_options.enable_point_size_builtin && msl_options.enable_point_size_default &&
 	    entry_point_is_vertex();
+	bool need_primitive_id = need_tesc_params || need_tese_params || is_ahit_shader();
 
 	if (need_subpass_input || need_sample_pos || need_subgroup_mask || need_vertex_params || need_tesc_params ||
 	    need_tese_params || need_multiview || need_dispatch_base || need_vertex_base_params || need_grid_params ||
@@ -753,7 +754,7 @@ void CompilerMSL::build_implicit_builtins()
 				mark_implicit_builtin(StorageClassInput, BuiltInInvocationId, var_id);
 			}
 
-			if ((need_tesc_params || need_tese_params) && !has_primitive_id)
+			if (need_primitive_id && !has_primitive_id)
 			{
 				uint32_t var_id = ir.increase_bound_by(1);
 
@@ -1657,6 +1658,22 @@ void CompilerMSL::emit_entry_point_declarations()
 	// Holds SetMeshOutputsEXT information. Threadgroup since first thread wins.
 	if (processing_entry_point && is_mesh_shader())
 		statement("threadgroup uint2 spvMeshSizes;");
+
+	if (is_rgen_shader())
+	{
+		for (const auto& payload : payloads)
+		{
+			statement("thread ", payload.copy_decl(), ";");
+		}
+	}
+
+	if (is_ahit_shader())
+	{
+		statement("_IntersectionResult _intersectionResult;");
+		statement("_intersectionResult.continueSearch = true;");
+		statement("_intersectionResult.acceptIntersection = true;");
+		statement("uint gl_InstanceCustomIndexEXT = _user_instance_id & ((1 << 22) - 1);");
+	}
 }
 
 string CompilerMSL::compile()
@@ -1923,7 +1940,7 @@ void CompilerMSL::preprocess_op_codes()
 		msl_options.manual_helper_invocation_updates |= should_enable;
 	}
 
-	if (is_intersection_query())
+	if (is_rgen_shader() || is_miss_shader() || is_ahit_shader() || is_chit_shader())
 	{
 		add_header_line("#if __METAL_VERSION__ >= 230");
 		add_header_line("#include <metal_raytracing>");
@@ -1943,7 +1960,8 @@ void CompilerMSL::localize_global_variables()
 		uint32_t v_id = *iter;
 		auto &var = get<SPIRVariable>(v_id);
 		if (var.storage == StorageClassPrivate || var.storage == StorageClassWorkgroup ||
-		    var.storage == StorageClassTaskPayloadWorkgroupEXT)
+		    var.storage == StorageClassTaskPayloadWorkgroupEXT ||
+		    var.storage == StorageClassRayPayloadKHR || var.storage == StorageClassIncomingRayPayloadKHR)
 		{
 			if (!variable_is_lut(var))
 				entry_func.add_local_variable(v_id);
@@ -1992,9 +2010,25 @@ void CompilerMSL::extract_global_variables_from_functions()
 
 		if (var.storage == StorageClassInput || var.storage == StorageClassOutput ||
 		    var.storage == StorageClassUniform || var.storage == StorageClassUniformConstant ||
+		    var.storage == StorageClassRayPayloadKHR || var.storage == StorageClassIncomingRayPayloadKHR ||
 		    var.storage == StorageClassPushConstant || var.storage == StorageClassStorageBuffer)
 		{
 			global_var_ids.insert(var.self);
+		}
+
+		if (var.storage == StorageClassRayPayloadKHR || var.storage == StorageClassIncomingRayPayloadKHR)
+		{
+			auto type_name = type_to_glsl(get_variable_data_type(var));
+			auto var_name = to_name(var.self);
+			payloads.push_back(Payload{ type_name, var_name });
+		}
+
+		if (var.storage == StorageClassHitAttributeKHR)
+		{
+			assert(hit_attr_name.empty());
+
+			auto var_name = to_name(var.self);
+			hit_attr_name = var_name;
 		}
 	});
 
@@ -2509,6 +2543,7 @@ void CompilerMSL::mark_packable_structs()
 			auto &type = this->get<SPIRType>(var.basetype);
 			if (type.pointer &&
 			    (type.storage == StorageClassUniform || type.storage == StorageClassUniformConstant ||
+			     type.storage == StorageClassRayPayloadKHR || type.storage == StorageClassIncomingRayPayloadKHR ||
 			     type.storage == StorageClassPushConstant || type.storage == StorageClassStorageBuffer) &&
 			    (has_decoration(type.self, DecorationBlock) || has_decoration(type.self, DecorationBufferBlock)))
 				mark_as_packable(type);
@@ -5831,6 +5866,14 @@ void CompilerMSL::emit_custom_templates()
 	static const char * const address_spaces[] = {
 		"thread", "constant", "device", "threadgroup", "threadgroup_imageblock", "ray_data", "object_data"
 	};
+
+	if (is_ahit_shader())
+	{
+		statement("struct _IntersectionResult {\n"
+		"  bool continueSearch [[continue_search]];\n"
+		"  bool acceptIntersection [[accept_intersection]];\n"
+		"};\n");
+	}
 
 	for (const auto &spv_func : spv_function_implementations)
 	{
@@ -10694,6 +10737,108 @@ void CompilerMSL::emit_instruction(const Instruction &instruction)
 		break;
 	}
 
+	case OpTraceRayKHR:
+	{
+		std::string descriptorSetStr;
+		for (uint32_t j = 0; j < kMaxArgumentBuffers; j++)
+		{
+			uint32_t id = argument_buffer_ids[j];
+			if (id == 0)
+			  continue;
+
+			auto &var = get<SPIRVariable>(id);
+			descriptorSetStr += to_name(var.self) + ", ";
+		}
+
+		std::string intersection_tags = "instancing, triangle_data, world_space_data";
+
+		begin_scope();
+		statement("ray _ray;");
+		statement("_ray.origin = " , to_expression(ops[6]), ";");
+		statement("_ray.min_distance = ", to_expression(ops[7]), ";");
+		statement("_ray.direction = ", to_expression(ops[8]), ";");
+		statement("_ray.max_distance = ", to_expression(ops[9]), ";");
+
+		statement("intersector<", intersection_tags, "> _intersector;");
+
+		statement("_intersector.assume_geometry_type(geometry_type::triangle);");
+
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsTerminateOnFirstHitKHRMask, "))");
+		begin_scope();
+		statement("_intersector.accept_any_intersection(true);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsOpaqueKHRMask, "))");
+		begin_scope();
+		statement("_intersector.force_opacity(forced_opacity::opaque);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsNoOpaqueKHRMask, "))");
+		begin_scope();
+		statement("_intersector.force_opacity(forced_opacity::non_opaque);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsCullBackFacingTrianglesKHRMask, "))");
+		begin_scope();
+		statement("_intersector.set_triangle_cull_mode(triangle_cull_mode::back);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsCullFrontFacingTrianglesKHRMask, "))");
+		begin_scope();
+		statement("_intersector.set_triangle_cull_mode(triangle_cull_mode::front);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsCullOpaqueKHRMask, "))");
+		begin_scope();
+		statement("_intersector.set_opacity_cull_mode(opacity_cull_mode::opaque);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsCullNoOpaqueKHRMask, "))");
+		begin_scope();
+		statement("_intersector.set_opacity_cull_mode(opacity_cull_mode::non_opaque);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsSkipTrianglesKHRMask, "))");
+		begin_scope();
+		statement("_intersector.set_geometry_cull_mode(geometry_cull_mode::triangle);");
+		end_scope();
+		statement("if (bool(", to_expression(ops[1]), " & ", RayFlagsSkipAABBsKHRMask, "))");
+		begin_scope();
+		statement("_intersector.set_geometry_cull_mode(geometry_cull_mode::bounding_box);");
+		end_scope();
+
+		statement("intersection_result<", intersection_tags, "> _ir;");
+
+		statement("_ir = _intersector.intersect(_ray, ", to_expression(ops[0]), ", spvIft", to_expression(ops[3]), ", ", to_expression(ops[10]), ");");
+
+		statement("if (_ir.type == intersection_type::none)");
+		begin_scope();
+		statement(to_expression(ops[10]), " = spvMissVft", to_expression(ops[5]), "[", to_expression(ops[5]) ,"](",
+			descriptorSetStr,
+			to_expression(ops[6]), ", ",
+			to_expression(ops[8]), ", ",
+			to_expression(ops[7]), ", ",
+			"_ir.distance, ",
+			to_expression(ops[10]),
+		");");
+		end_scope();
+		statement("else if (!bool(", to_expression(ops[1]), " & ", RayFlagsSkipClosestHitShaderKHRMask, "))");
+		begin_scope();
+		statement("uint _functionIndex = (_ir.user_instance_id >> 22);"); // Note: we ignore stride because it's fixed to to our GPU API
+		statement("uint _instanceCustomIndex = _ir.user_instance_id & ((1 << 22) - 1);");
+		statement(to_expression(ops[10]), " = spvChitVft", to_expression(ops[3]), "[_functionIndex](",
+			descriptorSetStr,
+			to_expression(ops[6]), ", ",
+			to_expression(ops[8]), ", ",
+			to_expression(ops[7]), ", ",
+			"_ir.distance, ",
+			"_instanceCustomIndex, ",
+			"_ir.primitive_id, ",
+			"_ir.instance_id, ",
+			"_ir.world_to_object_transform, ",
+			"_ir.object_to_world_transform, ",
+			"_ir.triangle_barycentric_coord.xy, ",
+			to_expression(ops[10]),
+		");");
+		end_scope();
+
+		end_scope();
+		break;
+	}
+
 	default:
 		CompilerGLSL::emit_instruction(instruction);
 		break;
@@ -11894,38 +12039,43 @@ void CompilerMSL::emit_function_prototype(SPIRFunction &func, const Bitset &)
 		else
 			decl += entry_point_args_classic(!func.arguments.empty());
 
-		// append entry point args to avoid conflicts in local variable names.
-		local_variable_names.insert(resource_names.begin(), resource_names.end());
-
-		// If entry point function has variables that require early declaration,
-		// ensure they each have an empty initializer, creating one if needed.
-		// This is done at this late stage because the initialization expression
-		// is cleared after each compilation pass.
-		for (auto var_id : vars_needing_early_declaration)
+		if (!is_ahit_shader())
 		{
-			auto &ed_var = get<SPIRVariable>(var_id);
-			ID &initializer = ed_var.initializer;
-			if (!initializer)
-				initializer = ir.increase_bound_by(1);
+			// append entry point args to avoid conflicts in local variable names.
+			local_variable_names.insert(resource_names.begin(), resource_names.end());
 
-			// Do not override proper initializers.
-			if (ir.ids[initializer].get_type() == TypeNone || ir.ids[initializer].get_type() == TypeExpression)
-				set<SPIRExpression>(ed_var.initializer, "{}", ed_var.basetype, true);
-		}
+			// If entry point function has variables that require early declaration,
+			// ensure they each have an empty initializer, creating one if needed.
+			// This is done at this late stage because the initialization expression
+			// is cleared after each compilation pass.
+			for (auto var_id : vars_needing_early_declaration)
+			{
+			  auto &ed_var = get<SPIRVariable>(var_id);
+			  ID &initializer = ed_var.initializer;
+			  if (!initializer)
+				  initializer = ir.increase_bound_by(1);
 
-		// add `taskPayloadSharedEXT` variable to entry-point arguments
-		for (auto &v : func.local_variables)
-		{
-			auto &var = get<SPIRVariable>(v);
-			if (var.storage != StorageClassTaskPayloadWorkgroupEXT)
-				continue;
+			  // Do not override proper initializers.
+			  if (ir.ids[initializer].get_type() == TypeNone || ir.ids[initializer].get_type() == TypeExpression)
+				  set<SPIRExpression>(ed_var.initializer, "{}", ed_var.basetype, true);
+			}
 
-			add_local_variable_name(v);
-			SPIRFunction::Parameter arg = {};
-			arg.id = v;
-			arg.type = var.basetype;
-			arg.alias_global_variable = true;
-			decl += join(", ", argument_decl(arg), " [[payload]]");
+			// add payload variables to entry-point arguments
+			for (auto &v : func.local_variables)
+			{
+				auto &var = get<SPIRVariable>(v);
+				if (var.storage != StorageClassTaskPayloadWorkgroupEXT &&
+					var.storage != StorageClassRayPayloadKHR &&
+					var.storage != StorageClassIncomingRayPayloadKHR)
+				  continue;
+
+				add_local_variable_name(v);
+				SPIRFunction::Parameter arg = {};
+				arg.id = v;
+				arg.type = var.basetype;
+				arg.alias_global_variable = true;
+				decl += join(", ", argument_decl(arg), " [[payload]]");
+			}
 		}
 	}
 
@@ -13288,6 +13438,8 @@ void CompilerMSL::emit_fixup()
 				statement(qual_pos_var_name, ".y = -(", qual_pos_var_name, ".y);", "    // Invert Y-axis for Metal");
 		}
 	}
+
+	emit_return();
 }
 
 // Return a string defining a structure member, with padding and packing.
@@ -14061,6 +14213,16 @@ string CompilerMSL::func_type_decl(SPIRType &type)
 	if (entry_point_returns_stage_output())
 		return_type = type_to_glsl(get_stage_out_struct_type()) + type_to_array_glsl(type, 0);
 
+	if (is_ahit_shader())
+	{
+		return_type = "_IntersectionResult";
+	}
+	if (is_chit_shader() || is_miss_shader())
+	{
+		assert(payloads.size() == 1);
+		return_type = payloads[0].type_name;
+	}
+
 	// Prepend a entry type, based on the execution model
 	string entry_type;
 	auto &execution = get_entry_point();
@@ -14101,6 +14263,21 @@ string CompilerMSL::func_type_decl(SPIRType &type)
 	case ExecutionModelTaskEXT:
 		entry_type = "[[object]]";
 		break;
+
+
+	case ExecutionModelRayGenerationKHR:
+		entry_type = "kernel";
+		break;
+
+	case ExecutionModelAnyHitKHR:
+		entry_type = "[[intersection(triangle, instancing, triangle_data, world_space_data)]]";
+		break;
+
+	case ExecutionModelMissKHR:
+	case ExecutionModelClosestHitKHR:
+		entry_type= "[[visible]]";
+		break;
+
 	default:
 		entry_type = "unknown";
 		break;
@@ -14122,6 +14299,26 @@ bool CompilerMSL::is_tese_shader() const
 bool CompilerMSL::is_mesh_shader() const
 {
 	return get_execution_model() == ExecutionModelMeshEXT;
+}
+
+bool CompilerMSL::is_miss_shader() const
+{
+	return get_execution_model() == spv::ExecutionModelMissKHR;
+}
+
+bool CompilerMSL::is_ahit_shader() const
+{
+	return get_execution_model() == ExecutionModelAnyHitKHR;
+}
+
+bool CompilerMSL::is_chit_shader() const
+{
+	return get_execution_model() == ExecutionModelClosestHitKHR;
+}
+
+bool CompilerMSL::is_rgen_shader() const
+{
+	return get_execution_model() == spv::ExecutionModelRayGenerationKHR;
 }
 
 bool CompilerMSL::uses_explicit_early_fragment_test()
@@ -14285,6 +14482,11 @@ string CompilerMSL::get_type_address_space(const SPIRType &type, uint32_t id, bo
 			addr_space = "object_data";
 		break;
 
+	case StorageClassIncomingRayPayloadKHR:
+	case StorageClassRayPayloadKHR:
+		addr_space = "thread";
+		break;
+
 	default:
 		break;
 	}
@@ -14358,6 +14560,11 @@ string CompilerMSL::entry_point_arg_stage_in()
 // and false for builtins that should be passed or calculated some other way.
 bool CompilerMSL::is_direct_input_builtin(BuiltIn bi_type)
 {
+	if (is_ahit_shader() || is_chit_shader() || is_miss_shader())
+	{
+		return false;
+	}
+
 	switch (bi_type)
 	{
 	// Vertex function in
@@ -14409,6 +14616,16 @@ bool CompilerMSL::is_direct_input_builtin(BuiltIn bi_type)
 		/* fallthrough */
 	case BuiltInSubgroupLocalInvocationId:
 		return !msl_options.emulate_subgroups;
+
+	// Ray tracing function in
+	case BuiltInWorldRayOriginKHR:
+	case BuiltInWorldRayDirectionKHR:
+	case BuiltInObjectRayOriginKHR:
+	case BuiltInObjectRayDirectionKHR:
+	case BuiltInRayTminKHR:
+	case BuiltInRayTmaxKHR:
+		return false;
+
 	default:
 		return true;
 	}
@@ -14690,6 +14907,105 @@ void CompilerMSL::entry_point_args_builtin(string &ep_args)
 		}
 	}
 
+	if (is_rgen_shader())
+	{
+		if (!ep_args.empty())
+			ep_args += ", ";
+
+		assert(payloads.size() > 0);
+
+		std::string descriptorSetStr;
+		for (uint32_t j = 0; j < kMaxArgumentBuffers; j++)
+		{
+			uint32_t id = argument_buffer_ids[j];
+			if (id == 0)
+			  continue;
+
+			auto &var = get<SPIRVariable>(id);
+				const auto &type = get_variable_data_type(var);
+			descriptorSetStr += "constant " + type_to_glsl(type) + "&, ";
+		}
+
+		uint32_t argBufIdx = kRtFunctionTablesBufferIndex;
+
+		for (uint32_t i = 0; i < payloads.size(); i++)
+		{
+			if (i != 0)
+			  ep_args += ", ";
+
+			ep_args += join("intersection_function_table<instancing, triangle_data, world_space_data> spvIft", i, "u [[buffer(",
+				convert_to_string(argBufIdx++), ")]]");
+
+			ep_args += join(", visible_function_table<",
+				payloads[i].type_name, "(",
+				  descriptorSetStr,
+				  "float3, float3, float, float, ", payloads[i].type_name, ")"
+				,"> spvMissVft", i,"u [[buffer(",
+			convert_to_string(argBufIdx++), ")]]");
+
+			ep_args += join(", visible_function_table<",
+				payloads[i].type_name, "(",
+				  descriptorSetStr,
+				  "float3, float3, float, float, uint, uint, uint, float4x3, float4x3, float2, ", payloads[i].type_name, ")"
+				,"> spvChitVft", i, "u [[buffer(",
+			convert_to_string(argBufIdx++), ")]]");
+		}
+	}
+
+	if (is_miss_shader())
+	{
+		assert(payloads.size() == 1);
+
+		if (!ep_args.empty())
+			ep_args += ", ";
+
+		ep_args += "float3 gl_WorldRayOriginEXT";
+		ep_args += ", float3 gl_WorldRayDirectionEXT";
+		ep_args += ", float gl_RayTminEXT";
+		ep_args += ", float gl_RayTmaxEXT";
+		ep_args += ", " + payloads[0].copy_decl();
+	}
+
+	if (is_ahit_shader())
+	{
+		assert(payloads.size() == 1);
+
+		if (!ep_args.empty())
+			ep_args += ", ";
+
+		ep_args += "float3 gl_WorldRayOriginEXT [[world_space_origin]]";
+		ep_args += ", float3 gl_WorldRayDirectionEXT [[world_space_direction]]";
+		ep_args += ", float gl_RayTminEXT [[min_distance]]";
+		ep_args += ", float gl_RayTmaxEXT [[max_distance]]";
+		ep_args += ", uint gl_PrimitiveID [[primitive_id]]";
+		ep_args += ", uint gl_InstanceID [[instance_id]]";
+		ep_args += ", float4x3 gl_WorldToObjectEXT [[world_to_object_transform]]";
+		ep_args += ", float4x3 gl_ObjectToWorldEXT [[object_to_world_transform]]";
+		ep_args += ", uint _user_instance_id [[user_instance_id]]"; // gets decoded to gl_InstanceCustomIndex
+		ep_args += ", float2 " + hit_attr_name + " [[barycentric_coord]]";
+		ep_args += ", ray_data " + payloads[0].ref_decl() + " [[payload]]";
+	}
+
+	if (is_chit_shader())
+	{
+		assert(payloads.size() == 1);
+
+		if (!ep_args.empty())
+			ep_args += ", ";
+
+		ep_args += "float3 gl_WorldRayOriginEXT";
+		ep_args += ", float3 gl_WorldRayDirectionEXT";
+		ep_args += ", float gl_RayTminEXT";
+		ep_args += ", float gl_RayTmaxEXT";
+		ep_args += ", uint gl_InstanceCustomIndexEXT";
+		ep_args += ", uint gl_PrimitiveID";
+		ep_args += ", uint gl_InstanceID";
+		ep_args += ", float4x3 gl_WorldToObjectEXT";
+		ep_args += ", float4x3 gl_ObjectToWorldEXT";
+		ep_args += ", float2 " + hit_attr_name;
+		ep_args += ", " + payloads[0].copy_decl();
+	}
+
 	if (is_mesh_shader())
 	{
 		if (!ep_args.empty())
@@ -14750,7 +15066,8 @@ string CompilerMSL::entry_point_args_argument_buffer(bool append_comma)
 		else
 			ep_args += type_to_glsl(type) + "& " + to_restrict(id, true) + to_name(id);
 
-		ep_args += " [[buffer(" + convert_to_string(buffer_binding) + ")]]";
+		if (is_rgen_shader() || get_execution_model() == ExecutionModelGLCompute)
+			ep_args += " [[buffer(" + convert_to_string(buffer_binding) + ")]]";
 
 		next_metal_resource_index_buffer = max(next_metal_resource_index_buffer, buffer_binding + 1);
 	}
@@ -15025,10 +15342,14 @@ void CompilerMSL::entry_point_args_discrete_descriptors(string &ep_args)
 				else
 					ep_args += type_to_glsl(type) + "& " + to_restrict(var_id, true) + r.name;
 
-				ep_args += " [[buffer(" + convert_to_string(r.index) + ")";
-				if (interlocked_resources.count(var_id))
-					ep_args += ", raster_order_group(0)";
-				ep_args += "]]";
+				// no PC [[buffer()]] tag in miss shaders etc.
+				if (is_rgen_shader() || get_execution_model() == ExecutionModelGLCompute)
+				{
+					ep_args += " [[buffer(" + convert_to_string(r.index) + ")";
+					if (interlocked_resources.count(var_id))
+						ep_args += ", raster_order_group(0)";
+					ep_args += "]]";
+				}
 			}
 			break;
 		}
@@ -16627,6 +16948,9 @@ string CompilerMSL::to_qualifiers_glsl(uint32_t id)
 	if (type.storage == StorageClassTaskPayloadWorkgroupEXT)
 		quals += "object_data ";
 
+	if (type.storage == StorageClassRayPayloadKHR || type.storage == StorageClassIncomingRayPayloadKHR)
+		quals += "thread ";
+
 	if (type.storage == StorageClassWorkgroup || (var && variable_decl_is_remapped_storage(*var, StorageClassWorkgroup)))
 		quals += "threadgroup ";
 
@@ -16806,14 +17130,14 @@ string CompilerMSL::type_to_glsl(const SPIRType &type, uint32_t id, bool member)
 		break;
 	case SPIRType::AccelerationStructure:
 		if (msl_options.supports_msl_version(2, 4))
-			type_name = "raytracing::acceleration_structure<raytracing::instancing>";
+			type_name = "acceleration_structure<instancing>";
 		else if (msl_options.supports_msl_version(2, 3))
-			type_name = "raytracing::instance_acceleration_structure";
+			type_name = "instance_acceleration_structure";
 		else
 			SPIRV_CROSS_THROW("Acceleration Structure Type is supported in MSL 2.3 and above.");
 		break;
 	case SPIRType::RayQuery:
-		return "raytracing::intersection_query<raytracing::instancing, raytracing::triangle_data>";
+		return "intersection_query<instancing, triangle_data>";
 	case SPIRType::MeshGridProperties:
 		return "mesh_grid_properties";
 
@@ -17895,6 +18219,9 @@ string CompilerMSL::builtin_to_glsl(BuiltIn builtin, StorageClass storage)
 	case BuiltInPrimitiveId:
 		return "gl_PrimitiveID";
 
+
+
+
 	default:
 		break;
 	}
@@ -17978,6 +18305,8 @@ string CompilerMSL::builtin_qualifier(BuiltIn builtin)
 				SPIRV_CROSS_THROW("PrimitiveId on macOS requires MSL 2.2.");
 			return "primitive_id";
 		case ExecutionModelMeshEXT:
+		case ExecutionModelClosestHitKHR:
+		case ExecutionModelAnyHitKHR:
 			return "primitive_id";
 		default:
 			SPIRV_CROSS_THROW("PrimitiveId is not supported in this execution model.");
@@ -18123,6 +18452,37 @@ string CompilerMSL::builtin_qualifier(BuiltIn builtin)
 	case BuiltInCullPrimitiveEXT:
 		return "primitive_culled";
 
+	case BuiltInLaunchIdKHR:
+		return "thread_position_in_grid";
+	case BuiltInLaunchSizeKHR:
+		return "threads_per_grid";
+	case BuiltInInstanceCustomIndexKHR:
+		return "user_instance_id";
+	//case BuiltInRayGeometryIndexKHR:
+	//	return "gl_RayGeometryIndexKHR";
+	case BuiltInWorldRayOriginKHR:
+		return "gl_WorldRayOriginKHR";
+	case BuiltInWorldRayDirectionKHR:
+		return "gl_WorldRayDirectionKHR";
+	//case BuiltInObjectRayOriginKHR:
+	//	return "gl_ObjectRayOriginKHR";
+	//case BuiltInObjectRayDirectionKHR:
+	//	return "gl_ObjectRayDirectionKHR";
+	case BuiltInRayTminKHR:
+		return "gl_RayTminKHR";
+	case BuiltInRayTmaxKHR:
+		return "gl_RayTmaxKHR";
+        // we use a user space buffer instead
+	case BuiltInObjectToWorldKHR:
+		return "gl_ObjectToWorldKHR";
+	case BuiltInWorldToObjectKHR:
+		return "gl_WorldToObjectKHR";
+        // we don't use these intrinsics
+	//case BuiltInHitKindKHR:
+	//	return "gl_HitKindKHR";
+	//case BuiltInIncomingRayFlagsKHR:
+	//	return "gl_IncomingRayFlagsKHR";
+
 	default:
 		return "unsupported-built-in";
 	}
@@ -18246,6 +18606,33 @@ string CompilerMSL::builtin_type_decl(BuiltIn builtin, uint32_t id)
 		return "uint2";
 	case BuiltInPrimitiveTriangleIndicesEXT:
 		return "uint3";
+
+	// Ray tracing function in
+	case BuiltInLaunchIdKHR:
+	case BuiltInLaunchSizeKHR:
+		return "uint3";
+
+	case BuiltInInstanceCustomIndexKHR:
+	case BuiltInRayGeometryIndexKHR:
+		return "uint";
+
+	case BuiltInWorldRayOriginKHR:
+	case BuiltInWorldRayDirectionKHR:
+	case BuiltInObjectRayOriginKHR:
+	case BuiltInObjectRayDirectionKHR:
+		return "float3";
+
+	case BuiltInRayTminKHR:
+	case BuiltInRayTmaxKHR:
+		return "float";
+
+	case BuiltInObjectToWorldKHR:
+	case BuiltInWorldToObjectKHR:
+		return "float4x3";
+
+	case BuiltInHitKindKHR:
+	case BuiltInIncomingRayFlagsKHR:
+		return "uint";
 
 	default:
 		return "unsupported-built-in-type";
@@ -20435,6 +20822,41 @@ void CompilerMSL::emit_mesh_tasks(SPIRBlock &block)
 	// - Caller ensures the SPIR-V is inlined, then this always holds true.
 	// - Pass down a "should terminate" bool to leaf functions and chain return (horrible and disgusting, let's not).
 	statement("return;");
+}
+
+void CompilerMSL::emit_ignore_intersection([[maybe_unused]] SPIRBlock &block)
+{
+    begin_scope();
+    statement("_intersectionResult.continueSearch = true;");
+    statement("_intersectionResult.acceptIntersection = false;");
+    statement("return _intersectionResult;");
+    end_scope();
+}
+
+void CompilerMSL::emit_terminate_ray([[maybe_unused]] SPIRBlock &block)
+{
+    begin_scope();
+    statement("_intersectionResult.continueSearch = false;");
+    statement("_intersectionResult.acceptIntersection = true;");
+    statement("return _intersectionResult;");
+    end_scope();
+}
+
+void CompilerMSL::emit_return()
+{
+  if (is_ahit_shader())
+  {
+    statement("return _intersectionResult;");
+  }
+  else if (is_chit_shader() || is_miss_shader())
+  {
+    assert(payloads.size() == 1);
+    statement("return ", payloads[0].var_name, ";");
+  }
+  else
+  {
+    statement("return;");
+  }
 }
 
 void CompilerMSL::emit_workgroup_initialization(const SPIRVariable &var)

@@ -7080,6 +7080,21 @@ void CompilerGLSL::emit_mesh_tasks(SPIRBlock &block)
 	          to_unpacked_expression(block.mesh.groups[2]), ");");
 }
 
+void CompilerGLSL::emit_ignore_intersection([[maybe_unused]] SPIRBlock& block)
+{
+  statement("ignoreIntersectionEXT;");
+}
+
+void CompilerGLSL::emit_terminate_ray([[maybe_unused]] SPIRBlock& block)
+{
+  statement("terminateRayEXT;");
+}
+
+void CompilerGLSL::emit_return()
+{
+  statement("return;");
+}
+
 void CompilerGLSL::emit_binary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, uint32_t op1, const char *op)
 {
 	// Various FP arithmetic opcodes such as add, sub, mul will hit this.
@@ -18847,7 +18862,7 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 			// we do not need an explicit return which looks out of place. Just end the function here.
 			// In the very weird case of for(;;) { return; } executing return is unconditional,
 			// but we actually need a return here ...
-			statement("return;");
+			emit_return();
 		}
 		break;
 	}
@@ -18907,11 +18922,11 @@ BlockID CompilerGLSL::emit_block_chain_inner(SPIRBlock &block)
 	}
 
 	case SPIRBlock::IgnoreIntersection:
-		statement("ignoreIntersectionEXT;");
+		emit_ignore_intersection(block);
 		break;
 
 	case SPIRBlock::TerminateRay:
-		statement("terminateRayEXT;");
+		emit_terminate_ray(block);
 		break;
 
 	case SPIRBlock::EmitMeshTasks:

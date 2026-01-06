@@ -758,6 +758,9 @@ protected:
 	void emit_unary_op(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op);
 	void emit_unary_op_cast(uint32_t result_type, uint32_t result_id, uint32_t op0, const char *op);
 	virtual void emit_mesh_tasks(SPIRBlock &block);
+	virtual void emit_ignore_intersection(SPIRBlock& block);
+	virtual void emit_terminate_ray(SPIRBlock& block);
+	virtual void emit_return();
 	bool expression_is_forwarded(uint32_t id) const;
 	bool expression_suppresses_usage_tracking(uint32_t id) const;
 	bool expression_read_implies_multiple_reads(uint32_t id) const;
@@ -976,7 +979,7 @@ protected:
 	uint32_t required_polyfills_relaxed = 0;
 	void require_polyfill(Polyfill polyfill, bool relaxed);
 
-	bool ray_tracing_is_khr = false;
+	bool ray_tracing_is_khr = true; // TODO: for some reason not detected
 	bool barycentric_is_nv = false;
 	void ray_tracing_khr_fixup_locations();
 

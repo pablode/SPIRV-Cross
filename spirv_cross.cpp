@@ -261,7 +261,9 @@ bool Compiler::block_is_pure(const SPIRBlock &block)
 		// Ray tracing builtins are impure.
 		case OpReportIntersectionKHR:
 		case OpIgnoreIntersectionNV:
+		case OpIgnoreIntersectionKHR:
 		case OpTerminateRayNV:
+		case OpTerminateRayKHR:
 		case OpTraceNV:
 		case OpTraceRayKHR:
 		case OpExecuteCallableNV:

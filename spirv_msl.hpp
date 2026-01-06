@@ -288,6 +288,10 @@ static const uint32_t kArgumentBufferBinding = ~(3u);
 
 static const uint32_t kMaxArgumentBuffers = 8;
 
+// For each payload in a MSL ray tracing shader we require three bindings
+// (IFT, miss VFT, closest-hit VFT), whose indices start at this offset.
+static const uint32_t kRtFunctionTablesBufferIndex = 6;
+
 // Decompiles SPIR-V to Metal Shading Language
 class CompilerMSL : public CompilerGLSL
 {
@@ -306,6 +310,7 @@ public:
 		uint32_t texel_buffer_texture_width = 4096; // Width of 2D Metal textures used as 1D texel buffers
 		uint32_t r32ui_linear_texture_alignment = 4;
 		uint32_t r32ui_alignment_constant_id = 65535;
+		uint32_t miss_vft_buffer_index = 30;
 		uint32_t swizzle_buffer_index = 30;
 		uint32_t indirect_params_buffer_index = 29;
 		uint32_t shader_output_buffer_index = 28;
@@ -928,6 +933,9 @@ protected:
 	void emit_mesh_entry_point();
 	void emit_mesh_outputs();
 	void emit_mesh_tasks(SPIRBlock &block) override;
+	void emit_ignore_intersection(SPIRBlock& block) override;
+	void emit_terminate_ray(SPIRBlock& block) override;
+	void emit_return() override;
 	void emit_workgroup_initialization(const SPIRVariable &var) override;
 
 	// Allow Metal to use the array<T> template to make arrays a value type
@@ -981,6 +989,10 @@ protected:
 	bool is_tesc_shader() const;
 	bool is_tese_shader() const;
 	bool is_mesh_shader() const;
+	bool is_miss_shader() const;
+	bool is_ahit_shader() const;
+	bool is_chit_shader() const;
+	bool is_rgen_shader() const;
 
 	void preprocess_op_codes();
 	void localize_global_variables();
@@ -1188,6 +1200,7 @@ protected:
 	uint32_t argument_buffer_padding_buffer_type_id = 0;
 	uint32_t argument_buffer_padding_image_type_id = 0;
 	uint32_t argument_buffer_padding_sampler_type_id = 0;
+	uint32_t miss_vft_buffer_id = 0;
 
 	bool does_shader_write_sample_mask = false;
 	bool frag_shader_needs_discard_checks = false;
@@ -1329,6 +1342,16 @@ protected:
 	SmallVector<uint32_t> disabled_frag_outputs;
 
 	std::unordered_set<SetBindingPair, InternalHasher> inline_uniform_blocks;
+
+	struct Payload
+	{
+		std::string type_name;
+		std::string var_name;
+		std::string copy_decl() const { return type_name + " " + var_name; }
+		std::string ref_decl() const { return type_name + "& " + var_name; }
+	};
+	std::vector<Payload> payloads;
+	std::string hit_attr_name;
 
 	uint32_t argument_buffer_ids[kMaxArgumentBuffers];
 	uint32_t argument_buffer_discrete_mask = 0;

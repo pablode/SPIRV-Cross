@@ -275,6 +275,8 @@ typedef enum spvc_basetype
 
 #define SPVC_MAKE_MSL_VERSION(major, minor, patch) ((major) * 10000 + (minor) * 100 + (patch))
 
+const unsigned SPVC_MSL_RT_FUNCTION_TABLES_BUFFER_INDEX = 6;
+
 /* Maps to C++ API. */
 typedef enum spvc_msl_platform
 {
@@ -418,6 +420,7 @@ SPVC_PUBLIC_API void spvc_msl_resource_binding_init_2(spvc_msl_resource_binding_
 #define SPVC_MSL_SWIZZLE_BUFFER_BINDING (~(1u))
 #define SPVC_MSL_BUFFER_SIZE_BUFFER_BINDING (~(2u))
 #define SPVC_MSL_ARGUMENT_BUFFER_BINDING (~(3u))
+#define SPVC_MSL_RT_FUNCTION_TABLES_BUFFER_INDEX 6
 
 /* Obsolete. Sticks around for backwards compatibility. */
 #define SPVC_MSL_AUX_BUFFER_STRUCT_VERSION 1
